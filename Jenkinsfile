@@ -1,5 +1,13 @@
 pipeline {
     agent any
+
+    parameters {
+        booleanParam(
+            name: 'PUSH_TO_ACR',
+            defaultValue: false,
+            description: 'Historical Azure push step; enable only with active credentials and explicit intent.'
+        )
+    }
       
     environment {
         APP_NAME = "msai-firstpjt-fastapi-app"
@@ -16,7 +24,7 @@ pipeline {
 
         stage('Checkout Code') {
             steps {
-                git branch: 'master', url: 'https://github.com/jaehyeon0420/ms-first-fast-repo.git'
+                git branch: 'master', url: 'https://github.com/ansrudwns/snapQ-fastapi.git'
             }
         }
 
@@ -30,6 +38,9 @@ pipeline {
         }
 
         stage('Login to Azure & Push to ACR') {
+            when {
+                expression { return params.PUSH_TO_ACR }
+            }
             steps {
                 withCredentials([
                     string(credentialsId: 'AZURE_APP_ID', variable: 'AZURE_APP_ID'),

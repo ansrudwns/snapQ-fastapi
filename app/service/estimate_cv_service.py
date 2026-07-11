@@ -29,6 +29,9 @@ def estimate_custom_vision(save_path) :
     # Custom Vision Model Name
     model_name = settings.CUSTOM_VISION_MODEL_NAME
 
+    if not all([prediction_key, prediction_endpoint, project_id, model_name]):
+        raise RuntimeError("Azure Custom Vision is not configured")
+
     credentials = ApiKeyCredentials(in_headers={"Prediction-key": prediction_key})
     predictor = CustomVisionPredictionClient(endpoint=prediction_endpoint, credentials=credentials)
     
@@ -54,8 +57,4 @@ def estimate_custom_vision(save_path) :
             for pred in results.predictions
         ]
     }
-    
-        
     return response
-            
-    
