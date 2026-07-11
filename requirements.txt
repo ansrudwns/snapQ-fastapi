@@ -2,6 +2,8 @@ azure-cognitiveservices-vision-customvision
 pillow==12.0.0
 matplotlib
 fastapi[all]
+pydantic-settings
+python-dotenv
 uvicorn[standard]
 numpy==2.3.3
 torch==2.9.1

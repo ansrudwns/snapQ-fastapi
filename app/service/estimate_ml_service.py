@@ -14,6 +14,9 @@ from PIL import Image, ImageDraw, ImageFont
 import platform
 from pathlib import Path
 import sys
+from functools import lru_cache
+from threading import Lock
+from app.service.upload_service import validate_filename
 
 
 # ============================================================================
@@ -62,6 +65,27 @@ VISUALIZATION_CONFIG = {
     'upscale_factor': 1.5,    # 시각화용 업스케일 (1.0=원본, 2.0=2배)
     'text_offset_y': 25,      # 텍스트 Y 오프셋
 }
+
+MODEL_INFERENCE_LOCK = Lock()
+
+
+@lru_cache(maxsize=1)
+def load_damage_model():
+    """Load the trusted state dict once per worker without downloading base weights."""
+    with open(MAPPING_PATH, "r", encoding="utf-8") as mapping_file:
+        mapping = json.load(mapping_file)
+    num_classes = len(mapping["damage_to_id"])
+    model = maskrcnn_resnet50_fpn(weights=None, weights_backbone=None)
+    in_features = model.roi_heads.box_predictor.cls_score.in_features
+    model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
+    in_features_mask = model.roi_heads.mask_predictor.conv5_mask.in_channels
+    model.roi_heads.mask_predictor = MaskRCNNPredictor(
+        in_features_mask, 256, num_classes
+    )
+    model_state_dict = torch.load(MODEL_PATH, map_location="cpu", weights_only=True)
+    model.load_state_dict(model_state_dict)
+    model.eval()
+    return model, mapping
 
 # ============================================================================
 # 겹침 제거 (더 큰 영역 우선)
@@ -205,43 +229,23 @@ def get_system_font(size=16):
 
 
 def estimate_torch_vision(cv_response_json) :
+    image_file = str(cv_response_json.get("image_file") or "")
+    date_folder, _ = validate_filename(image_file)
+    image_path = APP_PATH / "uploads" / date_folder / image_file
     
     # ============================================================================
     # damage_type_mapping.json 로드
     # ============================================================================
 
+    RESULT_PATH.mkdir(parents=True, exist_ok=True)
     try:
-        with open(MAPPING_PATH, 'r', encoding='utf-8') as f:
-            mapping = json.load(f)
-        print(f"\n[MAPPING]")
-        print(f"  Damage types: {list(mapping['damage_to_id'].keys())}")
-    except Exception as e:
-        sys.stderr.write(f'Mapping 로드 실패 {e}')  
-        #logger.error(f"Mapping 로드 실패: {e}")
-        
+        model, mapping = load_damage_model()
+    except Exception as exc:
+        raise RuntimeError("Mask R-CNN model initialization failed") from exc
 
-    # ============================================================================
-    # maskrcnn_model_final.pth 로드
-    # ============================================================================
-
-    try:
-        num_classes = len(mapping['damage_to_id'])
-        model = maskrcnn_resnet50_fpn(pretrained=True)
-        in_features = model.roi_heads.box_predictor.cls_score.in_features
-        model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-        in_features_mask = model.roi_heads.mask_predictor.conv5_mask.in_channels
-        model.roi_heads.mask_predictor = MaskRCNNPredictor(in_features_mask, 256, num_classes)
-        model_state_dict = torch.load(MODEL_PATH, map_location='cpu', weights_only=False)
-        model.load_state_dict(model_state_dict)
-        model.eval()
-        
-        print(f"\n[MODEL]")
-        print(f"  Classes: {num_classes}")
-        print(f"  ✓ Model loaded")
-    except Exception as e:
-        sys.stderr.write(f'모델 로드 실패 {e}')  
-        
-        #logger.error(f"모델 로드 실패: {e}")
+    print("\n[MODEL]")
+    print(f"  Classes: {len(mapping['damage_to_id'])}")
+    print("  Model ready")
         
 
     # ============================================================================
@@ -262,8 +266,7 @@ def estimate_torch_vision(cv_response_json) :
             print(f"  {tag}: {prob:.2%}")
         
     except Exception as e:
-        sys.stderr.write(f'Classification 결과 로드 실패 {e}')  
-        #logger.error(f"Classification 결과 로드 실패: {e}")
+        raise RuntimeError("Custom Vision result is invalid") from e
         
 
     # ============================================================================
@@ -272,24 +275,22 @@ def estimate_torch_vision(cv_response_json) :
 
     print(f"\n[MODEL 2 - DETECTION]")
 
-    if not os.path.exists(APP_PATH / "uploads" / cv_response_json['image_file'][:8] / cv_response_json['image_file']):
-        sys.stderr.write(f'추론 대상 이미지 로드 실패')  
-        #logger.error(f"추론 대상 이미지 로드 실패")
+    if not image_path.is_file():
+        raise RuntimeError("Inference image is missing")
         
     # Model 2 결과 정리
     model2_results = []
         
     try:
         # 파손 이미지 로드
-        image = Image.open(APP_PATH / "uploads" / cv_response_json['image_file'][:8] / cv_response_json['image_file']).convert('RGB')
+        image = Image.open(image_path).convert('RGB')
         image_width, image_height = image.size
         print(f"  Image size: {image_width}×{image_height}")
         
         image_tensor = torchvision.transforms.ToTensor()(image)
         
         # 추론 
-        model.eval()
-        with torch.no_grad():
+        with MODEL_INFERENCE_LOCK, torch.inference_mode():
             predictions = model([image_tensor])
         
         prediction = predictions[0]
@@ -359,10 +360,7 @@ def estimate_torch_vision(cv_response_json) :
         model2_results.sort(key=lambda x: x["area"], reverse=True)
         
     except Exception as e:
-        sys.stderr.write(f'Detection 추론 실패: {e}')  
-        #logger.error(f"Detection 추론 실패: {e}")
-        import traceback
-        traceback.print_exc()
+        raise RuntimeError("Mask R-CNN inference failed") from e
         
 
     # ============================================================================
@@ -591,17 +589,14 @@ def estimate_torch_vision(cv_response_json) :
             json.dump(inference_result, f, indent=2, ensure_ascii=False)
         print(f"\n✓ Saved inference result: {inference_json_filename}")
     except Exception as e:
-        sys.stderr.write(f'failed to save result: {e}')  
-        print('failed to save result')
-        import traceback
-        traceback.print_exc()
+        raise RuntimeError("Failed to save inference result") from e
 
     # ============================================================================
     # cost_result.json 저장
     # ============================================================================
 
     cost_result = {
-        "image_file": os.path.basename(APP_PATH / "uploads" / cv_response_json['image_file'][:8] / cv_response_json['image_file']),
+        "image_file": image_file,
         "image_size": [image_width, image_height],
         "model1_probabilities": {
             DAMAGE_TYPE_KR.get(k, k): round(v, 4) 
@@ -617,7 +612,9 @@ def estimate_torch_vision(cv_response_json) :
         "unit_costs": {
             DAMAGE_TYPE_KR.get(k, k): v 
             for k, v in UNIT_COSTS.items()
-        }
+        },
+        "estimation_method": "bbox_pixel_area_x_unit_cost_x_model_confidence",
+        "disclaimer": "Demo heuristic only; not a trained or market-validated repair quote."
     }
 
     # cost.json 생성
@@ -629,9 +626,7 @@ def estimate_torch_vision(cv_response_json) :
             json.dump(cost_result, f, indent=2, ensure_ascii=False)
         print(f"\n✓ Saved cost result: {cost_json_filename}")
     except Exception as e:
-        sys.stderr.write(f'failed to save cost result: {e}')  
-        print('failed to save cost result ')
-        import traceback
-        traceback.print_exc()
+        raise RuntimeError("Failed to save cost result") from e
 
-    print(f"\n✅ Cost estimation completed!")
+    print("\nCost estimation completed")
+    return cost_result

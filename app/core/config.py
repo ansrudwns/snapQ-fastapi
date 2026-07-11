@@ -5,11 +5,11 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parents[2]  # app/core/config.py 기준으로 상위 2단계
 
 class Settings(BaseSettings):
-    CUSTOM_VISION_KEY: str
-    CUSTOM_VISION_ENDPOINT: str
-    CUSTOM_VISION_PROJECT_ID : str
-    CUSTOM_VISION_MODEL_NAME : str
-    MODEL_BLOB_URL : str
+    CUSTOM_VISION_KEY: str | None = None
+    CUSTOM_VISION_ENDPOINT: str | None = None
+    CUSTOM_VISION_PROJECT_ID: str | None = None
+    CUSTOM_VISION_MODEL_NAME: str | None = None
+    MODEL_BLOB_URL: str | None = None
     
     
     class Config:
